@@ -1102,8 +1102,12 @@ impl Compositor {
         let dirty = self.committed.last()?;
         let surface = self.surfaces.get(&dirty.surface_id)?;
         let mapping = surface.mapping?;
+        let desktop = surface.data.external()?.clone();
         if !self.ready.is_empty()
-            || self.surfaces.len() != 1
+            || self
+                .surfaces
+                .iter()
+                .any(|(id, other)| *id != dirty.surface_id && other.mapping.is_some())
             || mapping.origin != (0, 0)
             || !surface.unscaled(mapping)
             || size != (surface.width, surface.height)
@@ -1111,7 +1115,6 @@ impl Compositor {
         {
             return None;
         }
-        let desktop = surface.data.external()?.clone();
         let (_, reserved) = self.take_committed();
         self.release(reserved);
         Some(desktop)

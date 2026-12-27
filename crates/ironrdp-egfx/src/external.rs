@@ -43,65 +43,83 @@ pub trait ExternalPicture: std::fmt::Debug + Send + Sync + std::any::Any {
     ) -> Option<Desktop>;
 }
 
+// Keep the raster path a plain Vec. Only shared reads of a retained
+// desktop (for example, a cache copy before a bitmap write) need OnceLock.
 #[derive(Debug, Default)]
 pub struct Pixels {
-    desktop: Option<Desktop>,
-    bytes: OnceLock<Vec<u8>>,
+    cpu: Vec<u8>,
+    retained: Option<Retained>,
+}
+
+#[derive(Debug)]
+struct Retained {
+    desktop: Desktop,
     bgra: bool,
+    snapshot: OnceLock<Vec<u8>>,
+}
+impl Retained {
+    fn len(&self) -> usize {
+        let (w, h) = self.desktop.size();
+        usize::from(w) * usize::from(h) * 4
+    }
+
+    fn read(&self) -> Vec<u8> {
+        match self.desktop.read(self.bgra) {
+            Ok(bytes) if bytes.len() == self.len() => bytes,
+            _ => {
+                tracing::error!("External surface readback failed; clearing unavailable pixels");
+                vec![0; self.len()]
+            }
+        }
+    }
 }
 impl From<Vec<u8>> for Pixels {
-    fn from(bytes: Vec<u8>) -> Self {
-        Self {
-            bytes: OnceLock::from(bytes),
-            ..Self::default()
-        }
+    fn from(cpu: Vec<u8>) -> Self {
+        Self { cpu, retained: None }
     }
 }
 impl Pixels {
     pub fn new(desktop: Desktop, bgra: bool) -> Self {
         Self {
-            desktop: Some(desktop),
-            bgra,
-            bytes: OnceLock::new(),
+            cpu: Vec::new(),
+            retained: Some(Retained {
+                desktop,
+                bgra,
+                snapshot: OnceLock::new(),
+            }),
         }
     }
     pub fn external(&self) -> Option<&Desktop> {
-        self.desktop.as_ref()
+        self.retained.as_ref().map(|p| &p.desktop)
     }
     pub fn len(&self) -> usize {
-        if let Some(d) = &self.desktop {
-            let (w, h) = d.size();
-            usize::from(w) * usize::from(h) * 4
-        } else {
-            self.bytes.get().map_or(0, Vec::len)
-        }
+        self.retained.as_ref().map_or(self.cpu.len(), Retained::len)
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-    fn ensure(&self) -> &Vec<u8> {
-        self.bytes.get_or_init(|| {
-            let Some(d) = &self.desktop else { return Vec::new() };
-            match d.read(self.bgra) {
-                Ok(bytes) if bytes.len() == self.len() => bytes,
-                _ => {
-                    tracing::error!("External surface readback failed; clearing unavailable pixels");
-                    vec![0; self.len()]
-                }
-            }
-        })
+
+    #[cold]
+    fn enter_raster(&mut self) {
+        if let Some(mut source) = self.retained.take() {
+            self.cpu = source.snapshot.take().unwrap_or_else(|| source.read());
+        }
     }
 }
 impl Deref for Pixels {
     type Target = Vec<u8>;
     fn deref(&self) -> &Vec<u8> {
-        self.ensure()
+        match &self.retained {
+            Some(source) => source.snapshot.get_or_init(|| source.read()),
+            None => &self.cpu,
+        }
     }
 }
 impl DerefMut for Pixels {
     fn deref_mut(&mut self) -> &mut Vec<u8> {
-        self.ensure();
-        self.desktop = None;
-        self.bytes.get_mut().expect("initialized by ensure")
+        if self.retained.is_some() {
+            self.enter_raster();
+        }
+        &mut self.cpu
     }
 }
