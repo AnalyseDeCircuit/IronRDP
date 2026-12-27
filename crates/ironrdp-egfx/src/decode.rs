@@ -357,6 +357,8 @@ pub type DecoderResult<T> = Result<T, DecoderError>;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum DecodedPicture {
+    /// A retained sample that can be composed without mapping CPU pixels.
+    External(std::sync::Arc<dyn crate::external::ExternalPicture>),
     /// RGBA pixels the decoder converted itself.
     Rgba(DecodedFrame),
     /// YUV 4:2:0 planes, which the graphics pipeline converts with the color transform MS-RDPEGFX specifies.
@@ -364,10 +366,18 @@ pub enum DecodedPicture {
 }
 
 impl DecodedPicture {
+    pub(crate) fn into_planes(self) -> DecoderResult<Self> {
+        match self {
+            Self::External(source) => source.planes().map(Self::Yuv420),
+            other => Ok(other),
+        }
+    }
+
     /// Picture width in pixels.
     pub fn width(&self) -> u32 {
         match self {
             Self::Rgba(frame) => frame.width(),
+            Self::External(source) => u32::from(source.size().0),
             Self::Yuv420(picture) => u32::from(picture.width()),
         }
     }
@@ -376,6 +386,7 @@ impl DecodedPicture {
     pub fn height(&self) -> u32 {
         match self {
             Self::Rgba(frame) => frame.height(),
+            Self::External(source) => u32::from(source.size().1),
             Self::Yuv420(picture) => u32::from(picture.height()),
         }
     }
@@ -384,6 +395,10 @@ impl DecodedPicture {
     pub fn allocated_bytes(&self) -> usize {
         match self {
             Self::Rgba(frame) => frame.data().len(),
+            Self::External(source) => {
+                let (w, h) = source.size();
+                usize::from(w).saturating_mul(usize::from(h)).saturating_mul(4)
+            }
             Self::Yuv420(picture) => picture.allocated_bytes(),
         }
     }

@@ -489,6 +489,7 @@ pub struct GraphicsPipelineClient {
     /// Combined AVC444 picture of each surface, kept between updates so a luma-only or
     /// chroma-only update combines with what earlier ones left.
     avc444_frames: BTreeMap<u16, Yuv444Frame>,
+    external_views: BTreeMap<u16, ExternalViews>,
     /// Pictures the YUV 4:2:0 decode path writes into, so each decode reuses the previous
     /// picture's planes. A decode overwrites the whole picture, so none of it is per surface.
     /// Index 0 is the AVC420 picture and the AVC444 main view, index 1 the AVC444 auxiliary view.
@@ -541,6 +542,15 @@ pub struct GraphicsPipelineClient {
     decode_timeouts: DecodeTimeouts,
 }
 
+#[derive(Debug)]
+struct ExternalViews {
+    main: std::sync::Arc<dyn crate::external::ExternalPicture>,
+    aux: std::sync::Arc<dyn crate::external::ExternalPicture>,
+    layout: Avc444Layout,
+    full: ExclusiveRectangle,
+    bytes: usize,
+}
+
 impl GraphicsPipelineClient {
     /// Create a new `GraphicsPipelineClient`
     ///
@@ -557,6 +567,7 @@ impl GraphicsPipelineClient {
             h264_decoder_surface: None,
             surface_h264_decoders: BTreeMap::new(),
             avc444_frames: BTreeMap::new(),
+            external_views: BTreeMap::new(),
             yuv420_scratch: [Yuv420Frame::default(), Yuv420Frame::default()],
             rgba_scratch: Vec::new(),
             clearcodec_decoder: None,
@@ -722,6 +733,7 @@ impl GraphicsPipelineClient {
         self.surfaces.clear();
         // The compositor reset below drops their budget charge with everything else.
         self.avc444_frames.clear();
+        self.external_views.clear();
         self.cache_import_attempted = false;
         self.offered_cache_keys = None;
         self.compositor.reset_protocol();
@@ -783,6 +795,11 @@ impl GraphicsPipelineClient {
     /// Dropping the iterator discards all remaining updates.
     pub fn drain_output_views(&mut self) -> impl Iterator<Item = OutputView<'_>> {
         self.compositor.drain_output_views()
+    }
+
+    /// Consume only a completed desktop mapped one-to-one to the session image.
+    pub fn take_external_desktop(&mut self, size: (u16, u16)) -> Option<crate::external::Desktop> {
+        self.compositor.take_external(size)
     }
 
     /// Take the RemoteApp window regions that changed in completed frames.
@@ -1393,6 +1410,9 @@ impl GraphicsPipelineClient {
     }
 
     fn release_avc444_frame(&mut self, surface_id: u16) {
+        if let Some(old) = self.external_views.remove(&surface_id) {
+            self.compositor.release_reservation(old.bytes);
+        }
         if let Some(frame) = self.avc444_frames.remove(&surface_id) {
             self.compositor.release_reservation(frame.allocated_bytes());
         }
@@ -1748,6 +1768,23 @@ impl GraphicsPipelineClient {
             .map(|s| (s.width, s.height))
             .unwrap_or((dest_rect.right, dest_rect.bottom));
 
+        if let DecodedPicture::External(source) = frame {
+            if self
+                .compositor
+                .external_picture(surface_id, source.as_ref(), dest_rect, region_rectangles)
+            {
+                return Ok(());
+            }
+            let planes = source
+                .planes()
+                .map_err(|e| pdu_other_err!("external AVC420 readback",source:e))?;
+            return self.paint_avc420(
+                surface_id,
+                dest_rect,
+                region_rectangles,
+                &DecodedPicture::Yuv420(planes),
+            );
+        }
         // Build and emit one AVC420 surface update from a destination rectangle
         // and its pixel data. Shared by the no-regionRects fallback and the
         // per-region loop so the BitmapUpdate shape lives in one place (mirrors
@@ -1780,6 +1817,7 @@ impl GraphicsPipelineClient {
             // copying from the frame origin. This matches the pre-#2042 behavior
             // for streams that legitimately omit regionRects.
             let cropped_data = match frame {
+                DecodedPicture::External(_) => return Err(pdu_other_err!("unexpected external picture")),
                 DecodedPicture::Rgba(frame) => {
                     crop_decoded_frame(frame.data(), frame.width(), frame.height(), dest_width, dest_height)
                 }
@@ -1839,6 +1877,7 @@ impl GraphicsPipelineClient {
             let data = match frame {
                 DecodedPicture::Rgba(frame) => copy_frame_region(frame.data(), frame.width(), &clipped),
                 DecodedPicture::Yuv420(picture) => convert(picture, &clipped, scratch),
+                DecodedPicture::External(_) => return Err(pdu_other_err!("unexpected external picture")),
             };
             scratch = emit_avc420(clipped, data);
         }
@@ -1972,6 +2011,75 @@ impl GraphicsPipelineClient {
         };
         let main = next_view(views.main.is_some())?;
         let auxiliary = next_view(views.auxiliary.is_some())?;
+
+        if let (Some(DecodedPicture::External(luma)), Some(DecodedPicture::External(chroma))) = (&main, &auxiliary)
+            && let Some(surface) = self.surfaces.get(&surface_id)
+        {
+            let size = (surface.width, surface.height);
+            let full = ExclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: size.0,
+                bottom: size.1,
+            };
+            let complete = |regions: &Option<Vec<ExclusiveRectangle>>| {
+                regions.as_ref().is_some_and(|rs| rs.iter().any(|r| *r == full))
+            };
+            let layout = if views.codec_id == Codec1Type::Avc444 {
+                Avc444Layout::V1
+            } else {
+                Avc444Layout::V2
+            };
+            let bytes = Yuv444Frame::allocation_size(size.0, size.1);
+            if luma.size() == chroma.size()
+                && complete(&views.main)
+                && complete(&views.auxiliary)
+                && let Some(desktop) = luma.pair(chroma.as_ref(), size, layout)
+                && self.compositor.reserve_for_surface(surface_id, bytes)
+            {
+                if self.compositor.set_external(surface_id, desktop, size) {
+                    self.release_avc444_frame(surface_id);
+                    self.external_views.insert(
+                        surface_id,
+                        ExternalViews {
+                            main: luma.clone(),
+                            aux: chroma.clone(),
+                            layout,
+                            full,
+                            bytes,
+                        },
+                    );
+                    return Ok(());
+                }
+                self.compositor.release_reservation(bytes);
+            }
+        }
+        // A chroma-only or partial update depends on the last combined picture.
+        // Rebuild that history exactly once when leaving direct presentation.
+        if let Some(saved) = self.external_views.get(&surface_id) {
+            let luma = saved
+                .main
+                .planes()
+                .map_err(|e| pdu_other_err!("main view readback",source:e))?;
+            let chroma = saved
+                .aux
+                .planes()
+                .map_err(|e| pdu_other_err!("auxiliary view readback",source:e))?;
+            let mut combined = Yuv444Frame::new(saved.full.right, saved.full.bottom);
+            let area = core::slice::from_ref(&saved.full);
+            combined.apply_main_view(&luma, area);
+            combined.apply_auxiliary_view(saved.layout, &chroma, area);
+            self.avc444_frames.insert(surface_id, combined);
+            self.external_views.remove(&surface_id);
+        }
+        let main = main
+            .map(DecodedPicture::into_planes)
+            .transpose()
+            .map_err(|e| pdu_other_err!("AVC444 luma",source:e))?;
+        let auxiliary = auxiliary
+            .map(DecodedPicture::into_planes)
+            .transpose()
+            .map_err(|e| pdu_other_err!("AVC444 chroma",source:e))?;
 
         match (main, auxiliary) {
             (Some(DecodedPicture::Rgba(main)), _) => {

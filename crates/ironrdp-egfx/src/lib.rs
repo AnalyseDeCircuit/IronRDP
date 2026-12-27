@@ -11,5 +11,6 @@ pub mod client;
 pub mod compositor;
 pub mod decode;
 pub mod encode;
+pub mod external;
 pub mod pdu;
 pub mod server;

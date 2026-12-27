@@ -14,7 +14,7 @@ const TILE_SIZE: u16 = 64;
 
 pub struct DecodedImage {
     pixel_format: PixelFormat,
-    data: Vec<u8>,
+    data: ironrdp_egfx::external::Pixels,
 
     /// Part of the pointer image which should be drawn
     pointer_src_rect: InclusiveRectangle,
@@ -148,7 +148,7 @@ impl DecodedImage {
 
         Self {
             pixel_format,
-            data: vec![0; len],
+            data: vec![0; len].into(),
             width,
             height,
 
@@ -175,6 +175,19 @@ impl DecodedImage {
 
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    /// The first software mutation converts this checkpoint to owned bytes.
+    pub fn external_desktop(&self) -> Option<&ironrdp_egfx::external::Desktop> {
+        self.data.external()
+    }
+
+    pub(crate) fn can_accept_external(&self) -> bool {
+        self.pointer.is_none() && matches!(self.pixel_format, PixelFormat::BgrA32 | PixelFormat::BgrX32)
+    }
+
+    pub(crate) fn replace_external(&mut self, d: ironrdp_egfx::external::Desktop) {
+        self.data = ironrdp_egfx::external::Pixels::new(d, true);
     }
 
     pub fn width(&self) -> u16 {
@@ -206,6 +219,9 @@ impl DecodedImage {
             .checked_mul(usize::from(height))
             .and_then(|pixels| pixels.checked_mul(usize::from(self.pixel_format.bytes_per_pixel())))
             .ok_or_else(|| SessionError::general("reset graphics framebuffer dimensions overflow"))?;
+        if self.data.external().is_some() {
+            self.data = Vec::new().into();
+        }
         let additional = len.saturating_sub(self.data.len());
         self.data
             .try_reserve_exact(additional)

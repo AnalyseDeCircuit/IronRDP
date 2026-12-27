@@ -1497,6 +1497,23 @@ pub fn composite_graphics_pipeline(
     if let Some((width, height)) = output_reset {
         image.reset_preserving_pointer(width, height)?;
     }
+    if image.can_accept_external()
+        && let Some(desktop) = gfx.take_external_desktop((image.width(), image.height()))
+    {
+        image.replace_external(desktop);
+        let region = InclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: image.width() - 1,
+            bottom: image.height() - 1,
+        };
+        return Ok(CompositedGraphics {
+            reset: output_reset.is_some(),
+            region: Some(region.clone()),
+            regions: vec![region],
+            window_updates: gfx.drain_window_updates(),
+        });
+    }
     let (region, regions) = composite_graphics_rows(
         image,
         gfx.drain_output_views().map(|u| (u.region, u.data, Some(u.stride))),

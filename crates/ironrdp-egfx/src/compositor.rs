@@ -149,7 +149,7 @@ struct Surface {
     width: u16,
     height: u16,
     /// RGBA8888, `width * height * 4` bytes.
-    data: Vec<u8>,
+    data: crate::external::Pixels,
     /// Output mapping if this surface is visible on the graphics output, else `None`.
     mapping: Option<OutputMapping>,
     /// RAIL window mapping if this surface is presented in a RemoteApp window, else `None`.
@@ -566,7 +566,7 @@ impl Compositor {
                 first_dirty: None,
                 width,
                 height,
-                data: vec![0; len],
+                data: vec![0; len].into(),
                 mapping: None,
                 window: None,
                 has_alpha: pixel_format == PixelFormat::ARgb,
@@ -671,7 +671,9 @@ impl Compositor {
         let w = dest.right.saturating_sub(dest.left);
         let h = dest.bottom.saturating_sub(dest.top);
         if let Some(surface) = self.surfaces.get_mut(&surface_id) {
-            if surface.has_alpha && surface.window.is_some() {
+            if let Some(next) = surface.data.external().and_then(|d| d.upload(dest, rgba)) {
+                surface.data = crate::external::Pixels::new(next, false);
+            } else if surface.has_alpha && surface.window.is_some() {
                 // MS-RDPEGFX 3.3.5.1: a non-Alpha codec copies only the color channels into a
                 // window-mapped surface, leaving the alpha the Alpha codec set.
                 blit_color_region(surface.canvas_mut(), x, y, w, h, rgba);
@@ -745,7 +747,11 @@ impl Compositor {
             let w = rect.right.saturating_sub(rect.left);
             let h = rect.bottom.saturating_sub(rect.top);
             if let Some(surface) = self.surfaces.get_mut(&surface_id) {
-                fill_region(surface.canvas_mut(), x, y, w, h, px);
+                if let Some(next) = surface.data.external().and_then(|d| d.fill(rect, px)) {
+                    surface.data = crate::external::Pixels::new(next, false);
+                } else {
+                    fill_region(surface.canvas_mut(), x, y, w, h, px);
+                }
             }
             self.record_dirty(surface_id, x, y, w, h);
         }
@@ -782,6 +788,17 @@ impl Compositor {
             .bottom
             .saturating_sub(src_rect.top)
             .min(src.height.saturating_sub(src_rect.top));
+        if src_id == dst_id
+            && let [point] = dst_points
+            && let Some(next) = src.data.external().and_then(|d| d.copy(src_rect, point.x, point.y))
+        {
+            let Some(dst) = self.surfaces.get_mut(&dst_id) else {
+                return;
+            };
+            dst.data = crate::external::Pixels::new(next, false);
+            self.record_dirty(dst_id, point.x, point.y, w, h);
+            return;
+        }
         let mut tile = copy_region(&src.data, src.width, src_rect.left, src_rect.top, w, h);
         let tile_has_alpha = src.has_alpha;
 
@@ -1043,6 +1060,61 @@ impl Compositor {
         let snapshot = core::mem::take(&mut self.snapshot_bytes);
         self.release((frame.len() * size_of::<DirtyRegion>()).saturating_sub(snapshot));
         (frame, snapshot)
+    }
+
+    pub(crate) fn external_picture(
+        &mut self,
+        id: u16,
+        picture: &dyn crate::external::ExternalPicture,
+        dest: &ExclusiveRectangle,
+        regions: &[ExclusiveRectangle],
+    ) -> bool {
+        let Some(s) = self.surfaces.get(&id) else { return false };
+        if s.window.is_some() || s.has_alpha {
+            return false;
+        }
+        let size = (s.width, s.height);
+        let Some(next) = picture.paint(s.data.external(), size, dest, regions) else {
+            return false;
+        };
+        self.set_external(id, next, size)
+    }
+
+    pub(crate) fn set_external(&mut self, id: u16, next: crate::external::Desktop, size: (u16, u16)) -> bool {
+        if next.size() != size
+            || self
+                .surfaces
+                .get(&id)
+                .is_none_or(|s| (s.width, s.height) != size || s.has_alpha || s.window.is_some())
+        {
+            return false;
+        }
+        self.snapshot_committed();
+        let Some(s) = self.surfaces.get_mut(&id) else {
+            return false;
+        };
+        s.data = crate::external::Pixels::new(next, false);
+        self.record_dirty(id, 0, 0, size.0, size.1);
+        true
+    }
+
+    pub(crate) fn take_external(&mut self, size: (u16, u16)) -> Option<crate::external::Desktop> {
+        let dirty = self.committed.last()?;
+        let surface = self.surfaces.get(&dirty.surface_id)?;
+        let mapping = surface.mapping?;
+        if !self.ready.is_empty()
+            || self.surfaces.len() != 1
+            || mapping.origin != (0, 0)
+            || !surface.unscaled(mapping)
+            || size != (surface.width, surface.height)
+            || size != (self.output_width, self.output_height)
+        {
+            return None;
+        }
+        let desktop = surface.data.external()?.clone();
+        let (_, reserved) = self.take_committed();
+        self.release(reserved);
+        Some(desktop)
     }
 
     /// Two frames can share one DVC message.
