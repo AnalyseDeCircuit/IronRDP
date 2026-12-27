@@ -481,17 +481,13 @@ impl Processor {
             })
     }
 
-    fn process_share_data(
-        ctx: ShareDataCtx,
+    pub(super) fn decode_share_data_pdu(
+        pdu: ShareDataPdu,
+        compression_flags: CompressionFlags,
+        compression_type: CompressionType,
         bulk_decompressor: &mut Option<BulkCompressor>,
-    ) -> SessionResult<Vec<ProcessorOutput>> {
-        let ShareDataCtx {
-            compression_flags,
-            compression_type,
-            pdu,
-            ..
-        } = ctx;
-        let (pdu, compression_flags) = match pdu {
+    ) -> SessionResult<(ShareDataPdu, CompressionFlags)> {
+        Ok(match pdu {
             ShareDataPdu::Compressed { pdu_type, data } => {
                 let data = Self::decompress_share_data(data, compression_flags, compression_type, bulk_decompressor)?;
                 (
@@ -500,7 +496,16 @@ impl Processor {
                 )
             }
             pdu => (pdu, compression_flags),
-        };
+        })
+    }
+
+    fn process_share_data(
+        ctx: ShareDataCtx,
+        bulk_decompressor: &mut Option<BulkCompressor>,
+    ) -> SessionResult<Vec<ProcessorOutput>> {
+        let compression_type = ctx.compression_type;
+        let (pdu, compression_flags) =
+            Self::decode_share_data_pdu(ctx.pdu, ctx.compression_flags, compression_type, bulk_decompressor)?;
 
         match pdu {
             ShareDataPdu::SaveSessionInfo(session_info) => {

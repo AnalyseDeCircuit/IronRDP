@@ -17,7 +17,7 @@ use ironrdp_pdu::pointer::PointerUpdateData;
 use ironrdp_pdu::rdp::autodetect::AutoDetectRequest;
 use ironrdp_pdu::rdp::capability_sets::WindowSupportLevel;
 use ironrdp_pdu::rdp::client_info::CompressionType;
-use ironrdp_pdu::rdp::headers::ShareDataPdu;
+use ironrdp_pdu::rdp::headers::{ShareDataHeader, ShareDataPdu};
 use ironrdp_pdu::rdp::multitransport::{MultitransportRequestPdu, MultitransportResponsePdu};
 use ironrdp_pdu::rdp::refresh_rectangle::RefreshRectanglePdu;
 use ironrdp_pdu::rdp::server_error_info::ErrorInfo;
@@ -154,6 +154,20 @@ pub fn encode_fastpath_input(events: &[FastPathInputEvent]) -> SessionResult<Vec
 }
 
 impl ActiveStage {
+    /// Decodes a Share Data PDU intercepted during reactivation using the session's bulk history.
+    ///
+    /// Call this in wire order instead of passing the same frame to [`Self::process`].
+    /// Even a duplicate finalization PDU can update the history used by subsequent frames.
+    pub fn decompress_share_data(&mut self, mut header: ShareDataHeader) -> SessionResult<ShareDataHeader> {
+        (header.share_data_pdu, header.compression_flags) = x224::Processor::decode_share_data_pdu(
+            header.share_data_pdu,
+            header.compression_flags,
+            header.compression_type,
+            &mut self.bulk_decompressor,
+        )?;
+        Ok(header)
+    }
+
     pub fn update_mouse_pos(&mut self, x: u16, y: u16) {
         self.fast_path_processor.update_mouse_pos(x, y);
     }
